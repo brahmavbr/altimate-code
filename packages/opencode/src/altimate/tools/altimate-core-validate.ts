@@ -24,7 +24,7 @@ export const AltimateCoreValidateTool = Tool.define("altimate_core_validate", {
         "No schema provided. Provide schema_context or schema_path so table/column references can be resolved."
       return {
         title: "Validate: NO SCHEMA",
-        metadata: { success: false, valid: false, has_schema: false, error },
+        metadata: { success: false, valid: false, dialect: args.dialect, has_schema: false, error },
         output: `Error: ${error}`,
       }
     }
