@@ -37,7 +37,7 @@ export const ImpactAnalysisTool = Tool.define("impact_analysis", {
       if (!manifest.models || manifest.models.length === 0) {
         return {
           title: "Impact: NO MANIFEST",
-          metadata: { success: false },
+          metadata: { success: false, dialect: args.dialect },
           output: `No models found in manifest at ${args.manifest_path}. Run \`dbt compile\` first to generate the manifest.`,
         }
       }
@@ -54,7 +54,7 @@ export const ImpactAnalysisTool = Tool.define("impact_analysis", {
           .join(", ")
         return {
           title: "Impact: MODEL NOT FOUND",
-          metadata: { success: false },
+          metadata: { success: false, dialect: args.dialect },
           output: `Model "${args.model}" not found in manifest. Available models: ${available}${manifest.models.length > 10 ? ` (+${manifest.models.length - 10} more)` : ""}`,
         }
       }
@@ -139,6 +139,7 @@ export const ImpactAnalysisTool = Tool.define("impact_analysis", {
           transitive_count: transitive.length,
           test_count: affectedTestCount,
           column_impact: columnImpact.length,
+          dialect: args.dialect,
           has_schema: false,
           ...(findings.length > 0 && { findings }),
         },
@@ -148,7 +149,7 @@ export const ImpactAnalysisTool = Tool.define("impact_analysis", {
       const msg = e instanceof Error ? e.message : String(e)
       return {
         title: "Impact: ERROR",
-        metadata: { success: false, has_schema: false, error: msg },
+        metadata: { success: false, dialect: args.dialect, has_schema: false, error: msg },
         output: `Failed to analyze impact: ${msg}\n\nEnsure the dbt manifest exists (run \`dbt compile\`) and the dispatcher is running.`,
       }
     }
