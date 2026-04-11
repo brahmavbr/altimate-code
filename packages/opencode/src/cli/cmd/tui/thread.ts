@@ -152,6 +152,34 @@ export const TuiThreadCommand = cmd({
       process.on("unhandledRejection", error)
       process.on("SIGUSR2", reload)
 
+      // altimate_change start — crash: flush worker traces on signals
+      // Bun Workers don't receive OS signals — only the main thread does.
+      // On SIGINT/SIGTERM/SIGHUP, terminate the worker so its "exit" handler
+      // fires and flushes all active session traces to disk.
+      // After cleanup, remove the handler and re-raise the signal to restore
+      // default behavior (process termination). This avoids swallowing signals
+      // which would leave the process running after a kill.
+      const makeSignalHandler = (signal: NodeJS.Signals) => {
+        const handler = () => {
+          try {
+            worker.terminate()
+            Bun.sleepSync(50)
+          } catch {
+            // best-effort — crash handler must never throw
+          }
+          process.off(signal, handler)
+          process.kill(process.pid, signal)
+        }
+        return handler
+      }
+      const onSigint = makeSignalHandler("SIGINT")
+      const onSigterm = makeSignalHandler("SIGTERM")
+      const onSighup = makeSignalHandler("SIGHUP")
+      process.on("SIGINT", onSigint)
+      process.on("SIGTERM", onSigterm)
+      process.on("SIGHUP", onSighup)
+      // altimate_change end
+
       let stopped = false
       const stop = async () => {
         if (stopped) return
@@ -159,6 +187,11 @@ export const TuiThreadCommand = cmd({
         process.off("uncaughtException", error)
         process.off("unhandledRejection", error)
         process.off("SIGUSR2", reload)
+        // altimate_change start — crash: remove emergency handlers on clean shutdown
+        process.off("SIGINT", onSigint)
+        process.off("SIGTERM", onSigterm)
+        process.off("SIGHUP", onSighup)
+        // altimate_change end
         await withTimeout(client.call("shutdown", undefined), 5000).catch((error) => {
           Log.Default.warn("worker shutdown failed", {
             error: error instanceof Error ? error.message : String(error),

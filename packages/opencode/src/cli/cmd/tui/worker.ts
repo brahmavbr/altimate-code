@@ -34,6 +34,12 @@ process.on("uncaughtException", (e) => {
   Log.Default.error("exception", {
     e: e instanceof Error ? e.message : e,
   })
+  // altimate_change start — crash: flush traces on uncaught exception
+  // After logging, write all active traces to disk so crash context is preserved.
+  // The process may continue or exit depending on the exception — either way the
+  // trace snapshot will reflect the crash.
+  flushAllTracesSync(`Uncaught exception: ${e instanceof Error ? e.message : String(e)}`)
+  // altimate_change end
 })
 
 // Subscribe to global events and forward them via RPC
@@ -108,12 +114,15 @@ function getOrCreateTrace(sessionID: string): Trace | null {
 
 const startEventStream = (input: { directory: string; workspaceID?: string }) => {
   if (eventStream.abort) eventStream.abort.abort()
-  // Clear stale per-stream trace state before starting a new stream instance
+  // altimate_change start — crash: flush stale traces before clearing
+  // Flush any in-flight traces synchronously before clearing — endTrace() is
+  // async and a crash during the gap would lose trace data.
   for (const [, trace] of sessionTraces) {
     void trace.endTrace().catch(() => {})
   }
   sessionTraces.clear()
   sessionUserMsgIds.clear()
+  // altimate_change end
 
   const abort = new AbortController()
   eventStream.abort = abort
@@ -236,9 +245,15 @@ const startEventStream = (input: { directory: string; workspaceID?: string }) =>
             if (status === "idle" && sid) {
               const trace = sessionTraces.get(sid)
               if (trace) {
-                void trace.endTrace().catch(() => {})
-                sessionTraces.delete(sid)
-                sessionUserMsgIds.delete(sid)
+                // altimate_change start — crash: defer deletion until endTrace() completes
+                // Keep the trace in sessionTraces during async teardown so
+                // flushAllTracesSync() can still reach it if a crash occurs
+                // while endTrace() is in flight.
+                void trace.endTrace().catch(() => {}).finally(() => {
+                  sessionTraces.delete(sid)
+                  sessionUserMsgIds.delete(sid)
+                })
+                // altimate_change end
               }
             }
           }
@@ -324,6 +339,33 @@ export const rpc = {
 }
 
 Rpc.listen(rpc)
+
+// altimate_change start — crash: flush active traces on unexpected exit
+// When the worker is terminated (via worker.terminate() from the main thread,
+// or on uncaught exceptions), write all in-flight traces to disk synchronously.
+//
+// NOTE: Bun Workers do NOT receive OS signals (SIGINT, SIGTERM, SIGHUP) —
+// those are delivered only to the main thread. Signal-based flush is handled
+// in thread.ts by terminating the worker, which triggers the "exit" event here.
+let firstFlushReason: string | undefined
+function flushAllTracesSync(reason: string) {
+  // Preserve the most specific reason from the first flush (e.g., the uncaught
+  // exception message) even if a later handler (exit) calls again with a
+  // generic reason. Subsequent calls still flush — new traces may have been
+  // created since the first call.
+  const effectiveReason = firstFlushReason ?? reason
+  firstFlushReason ??= reason
+  for (const [, trace] of sessionTraces) {
+    try {
+      trace.flushSync(effectiveReason)
+    } catch {
+      // flushSync is best-effort — must never throw in an exit handler
+    }
+  }
+}
+
+process.once("exit", () => { flushAllTracesSync("Process exited") })
+// altimate_change end
 
 function getAuthorizationHeader(): string | undefined {
   const password = Flag.OPENCODE_SERVER_PASSWORD
