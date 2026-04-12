@@ -9,377 +9,169 @@ description: Analyze lakehouse table health and surface cost-optimization recomm
 **Agent:** any (read-only analysis)
 **Tools used:** sql_execute, warehouse_list, schema_inspect
 
-Analyze lakehouse table health using warehouse-native SQL to surface cost-optimization signals: small-file detection, snapshot/version bloat, partition skew, clustering overlap, write amplification, and compaction economics. Produces a dollar-denominated cost report with fix commands and payback estimates.
+Analyze Iceberg (Snowflake) or Delta (Databricks) table health via warehouse-native SQL. Surfaces small-file bloat, snapshot/version bloat, partition skew, clustering overlap, write amplification, cold columns, DV/indexing config, and compaction economics — with dollar estimates, fix commands, and payback calculations.
 
-**Supported warehouses:** Snowflake (Iceberg tables), Databricks (Delta tables).
-**Not supported:** BigQuery, Redshift, Trino, DuckDB, raw lakehouse (no equivalent table functions exist via SQL).
+Not supported: BigQuery, Redshift, Trino, DuckDB (no file-level metadata via SQL).
+
+## Default Cost Rates
+
+Use user-provided rates if given, otherwise:
+
+| Rate | Snowflake | Databricks |
+|------|-----------|------------|
+| Storage | $0.023/GB-month | $0.023/GB-month |
+| Compute | $3.00/credit | $0.55/DBU |
+| Compaction throughput | ~100 MB/s | ~100 MB/s |
+
+State assumed rates in the report footer.
 
 ## Workflow
 
-### Phase 0 — Detect warehouse type
-
-Use `warehouse_list` to identify the active connection. Branch on warehouse type:
-
-- **Snowflake** -> go to [Snowflake Path](#snowflake-path)
-- **Databricks** -> go to [Databricks Path](#databricks-path)
-- **Other** -> exit with: "This skill supports Snowflake (Iceberg) and Databricks (Delta) tables only. Your current connection is `<type>`, which does not expose file-level metadata via SQL."
-
-### Phase 1 — Accept user-provided cost rates (optional)
-
-If the user provides custom rates in their prompt (e.g., "Our Snowflake credits cost $1.80", "We're on Databricks Premium at $0.55/DBU"), use those for dollar estimates. Otherwise use defaults:
-
-| Rate | Snowflake default | Databricks default |
-|------|-------------------|--------------------|
-| Storage | $0.023/GB-month (S3 Standard) | $0.023/GB-month (S3 Standard) |
-| Compute | $3.00/credit (Enterprise on-demand) | $0.55/DBU (SQL Warehouse Premium) |
-| Compaction throughput | ~100 MB/s (XS warehouse) | ~100 MB/s (Photon) |
-
-State the assumed rates in the report footer so the user can verify.
+Use `warehouse_list` to detect connection type, then follow the matching path. Exit early for unsupported warehouses.
 
 ---
 
-## Snowflake Path
+## Snowflake Path (Iceberg)
 
-### Step 1 — Detect Iceberg table
+Run these queries via `sql_execute`. Skip any step that returns a permission error — note the limitation in the report and continue.
 
+**Step 1 — Confirm Iceberg:**
 ```sql
 SHOW TABLES LIKE '<table>' IN SCHEMA <database>.<schema>;
 ```
+If `table_type` is not `ICEBERG`, exit: "Not an Iceberg table. Use `/cost-report` for standard Snowflake tables."
 
-Check the `kind` or `table_type` column for `ICEBERG`. If the table is **not** Iceberg, exit with:
-> "This table is not an Iceberg table. The lakehouse-cost-discovery skill analyzes Iceberg and Delta tables only. For standard Snowflake tables, use `/cost-report` instead."
-
-### Step 2 — Gather file-level metadata
-
+**Step 2 — File-level metadata** (small files, partition skew, cold columns):
 ```sql
-SELECT
-  FILE_PATH,
-  FILE_SIZE_IN_BYTES,
-  RECORD_COUNT,
-  COLUMN_SIZES,
-  NULL_VALUE_COUNTS,
-  VALUE_COUNTS,
-  LOWER_BOUNDS,
-  UPPER_BOUNDS,
-  PARTITION
-FROM TABLE(
-  INFORMATION_SCHEMA.ICEBERG_TABLE_FILES('<db>.<schema>.<table>')
-)
+SELECT FILE_PATH, FILE_SIZE_IN_BYTES, RECORD_COUNT, COLUMN_SIZES,
+       NULL_VALUE_COUNTS, VALUE_COUNTS, LOWER_BOUNDS, UPPER_BOUNDS, PARTITION
+FROM TABLE(INFORMATION_SCHEMA.ICEBERG_TABLE_FILES('<db>.<schema>.<table>'))
 LIMIT 10000;
 ```
+Compute: file count, total bytes, size distribution (`<1MB / 1-16MB / 16-128MB / 128MB-1GB / >1GB`), small-file count (threshold from table properties or default 512MB), per-partition skew (p95/median), per-column bytes (top 3), per-column null fraction.
 
-**Safety:** The `LIMIT 10000` prevents runaway result sets on large tables. If the query returns exactly 10,000 rows, note in the report: "Sampled first 10,000 files. Full analysis requires the metadata reader for tables with >10,000 data files."
+If result is exactly 10,000 rows, note: "Sampled 10,000 files. Full analysis needs the metadata reader."
 
-From this result set, compute:
-
-- **Total file count** and **total bytes**
-- **File size distribution**: bucket files into `<1 MB`, `1-16 MB`, `16-128 MB`, `128 MB-1 GB`, `>1 GB`. Count and sum bytes per bucket.
-- **Small-file count**: files below target size (read from table properties if set, default 512 MB)
-- **Per-partition row count and byte size**: group by `PARTITION`. Compute skew metric = p95 / median ratio.
-- **Per-column storage bytes**: aggregate `COLUMN_SIZES` across files. Identify top 3 columns by total bytes.
-- **Per-column null fraction**: `SUM(NULL_VALUE_COUNTS[col]) / SUM(VALUE_COUNTS[col])`
-
-### Step 3 — Gather snapshot history
-
+**Step 3 — Snapshot history** (bloat, write amplification):
 ```sql
-SELECT
-  SNAPSHOT_ID,
-  PARENT_SNAPSHOT_ID,
-  TIMESTAMP,
-  OPERATION,
-  SUMMARY
-FROM TABLE(
-  INFORMATION_SCHEMA.ICEBERG_TABLE_SNAPSHOTS('<db>.<schema>.<table>')
-)
+SELECT SNAPSHOT_ID, PARENT_SNAPSHOT_ID, TIMESTAMP, OPERATION, SUMMARY
+FROM TABLE(INFORMATION_SCHEMA.ICEBERG_TABLE_SNAPSHOTS('<db>.<schema>.<table>'))
 ORDER BY TIMESTAMP DESC;
 ```
+Compute: snapshot count, age of oldest, accumulation rate, write pattern (append/overwrite/delete frequency), write amplification (files added vs removed from `SUMMARY`).
 
-Compute:
-- **Retained snapshot count** and **age of oldest snapshot**
-- **Snapshot accumulation rate** (snapshots per day)
-- **Write pattern**: frequency of `append` vs `overwrite` vs `delete` operations
-
-### Step 4 — Gather clustering quality
-
+**Step 4 — Clustering quality** (skip if no clustering key):
 ```sql
 SELECT SYSTEM$CLUSTERING_INFORMATION('<db>.<schema>.<table>');
 ```
+Extract: `average_overlaps` (target < 2.0), `average_depth`, `cluster_by_keys`, `total_constant_partition_count / total_partition_count`.
 
-Parse the JSON result. Extract:
-- `average_overlaps` (overlap ratio — target: < 2.0)
-- `average_depth` (clustering depth)
-- `cluster_by_keys`
-- `total_constant_partition_count` / `total_partition_count` (% fully clustered)
-
-If the table has no clustering key, skip this step and note: "No clustering key defined."
-
-### Step 5 — Gather storage retention cost
-
+**Step 5 — Storage retention cost:**
 ```sql
-SELECT
-  TABLE_NAME,
-  ACTIVE_BYTES,
-  TIME_TRAVEL_BYTES,
-  FAILSAFE_BYTES,
-  RETAINED_FOR_CLONE_BYTES
+SELECT ACTIVE_BYTES, TIME_TRAVEL_BYTES, FAILSAFE_BYTES, RETAINED_FOR_CLONE_BYTES
 FROM SNOWFLAKE.ACCOUNT_USAGE.TABLE_STORAGE_METRICS
-WHERE TABLE_CATALOG = '<db>'
-  AND TABLE_SCHEMA = '<schema>'
-  AND TABLE_NAME = '<table>'
-ORDER BY ID DESC
-LIMIT 1;
+WHERE TABLE_CATALOG = '<db>' AND TABLE_SCHEMA = '<schema>' AND TABLE_NAME = '<table>'
+ORDER BY ID DESC LIMIT 1;
 ```
+Retention overhead = `TIME_TRAVEL_BYTES + FAILSAFE_BYTES + RETAINED_FOR_CLONE_BYTES`. Convert to $/month.
 
-`TIME_TRAVEL_BYTES + FAILSAFE_BYTES + RETAINED_FOR_CLONE_BYTES` is the storage overhead from retained snapshots. Convert to monthly dollar cost at the storage rate.
-
-If this query returns a permission error, skip and note: "Storage metrics not accessible. Grant access to `SNOWFLAKE.ACCOUNT_USAGE.TABLE_STORAGE_METRICS` for retention cost analysis."
-
-### Step 6 — Produce the Snowflake report
-
+**Step 6 — Query history** (compaction cadence):
+```sql
+SELECT query_id, bytes_scanned, total_elapsed_time, start_time
+FROM SNOWFLAKE.ACCOUNT_USAGE.QUERY_HISTORY
+WHERE query_text ILIKE '%<table>%'
+  AND start_time >= DATEADD(DAY, -30, CURRENT_TIMESTAMP())
+  AND execution_status = 'SUCCESS'
+ORDER BY start_time DESC LIMIT 500;
 ```
-## Lakehouse Cost Analysis: <db>.<schema>.<table>
+Compute: queries/day, avg scan size, read cost proxy (frequency x avg scan x compute rate).
 
-### Table Overview
-- Format: Iceberg (Snowflake-managed)
-- Rows: <N>  |  Files: <N>  |  Size: <N GB>
-- Last write: <timestamp>  |  Clustering key: <cols>
+### Snowflake Report Sections
 
-### Small Files
-- <N> files below <target> threshold (<X%> of total files)
-- Median file size: <N MB> (target: <N MB>)
-- File size distribution:
-  | Bucket | Files | Bytes | % of Total |
-  |--------|-------|-------|------------|
-- Estimated impact: ~<N>x metadata overhead on every query
-- **Fix:** `ALTER ICEBERG TABLE <table> ...`
+Produce a report with these sections. Omit any section whose queries failed — replace with a permission note.
 
-### Snapshot Bloat
-- <N> snapshots retained, oldest <N days> ago
-- Accumulation rate: <N> snapshots/day
-- Retained snapshot storage: <N GB> (~$<N>/month at $<rate>/GB)
-- **Fix:** `ALTER ICEBERG TABLE <table> expire_snapshots ...`
+1. **Table Overview** — format, rows, files, size, last write, clustering key
+2. **Small Files** — count below threshold, median size, size distribution table, metadata overhead estimate, fix command
+3. **Snapshot Bloat** — count, oldest age, accumulation rate, retained storage in GB and $/month, fix command
+4. **Partition Skew** — partition count, skew ratio, top 3 partitions table
+5. **Clustering Quality** — overlap ratio, depth, % fully clustered, scan overhead estimate, fix command
+6. **Write Amplification** — files added/removed per commit, amplification ratio
+7. **Cold Columns** — top 3 columns by size with null fractions
+8. **Compaction Cadence** — queries/day, avg scan, read overhead $/day, recommended cadence
+9. **Estimated Total Savings** — table with category, monthly savings, one-time cost, payback
 
-### Partition Skew
-- <N> partitions, skew ratio (p95/median): <N>x
-- Top 3 partitions by size:
-  | Partition | Files | Bytes | Rows |
-  |-----------|-------|-------|------|
-- Recommendation: <specific advice based on skew ratio>
-
-### Clustering Quality
-- Overlap ratio: <N> (target: < 2.0)
-- Clustering depth: <N>
-- Fully clustered partitions: <N>/<N> (<X%>)
-- Estimated scan overhead: ~<N>x vs perfectly clustered
-- **Fix:** `ALTER TABLE <table> RECLUSTER`
-
-### Cold Columns
-- Top 3 columns by storage:
-  | Column | Size | % of Table | Null Fraction |
-  |--------|------|------------|---------------|
-- Recommendation: review if these columns are queried frequently
-
-### Estimated Total Savings
-| Category | Monthly Savings | One-Time Cost | Payback |
-|----------|----------------|---------------|---------|
-| Snapshot expiry | $<N>/mo | — | Immediate |
-| Compaction | $<N>/mo | $<N> | <N> days |
-| Reclustering | $<N>/mo | $<N> | <N> days |
-| **Total** | **$<N>/mo** | **$<N>** | **<N> days** |
-
-> Assumed rates: $<rate>/credit (compute), $<rate>/GB-month (storage). Override by telling me your rates.
-> Analysis consumed approximately <N> seconds of warehouse compute.
-```
-
-If any section's query returned a permission error or was skipped, replace the section content with a note explaining why and what permission is needed.
+Footer: assumed rates, warehouse compute time consumed.
 
 ---
 
-## Databricks Path
+## Databricks Path (Delta)
 
-### Step 1 — Detect Delta table and gather table-level metadata
+Run these queries via `sql_execute`. Skip any step that returns a permission error — note the limitation in the report and continue.
 
+**Step 1 — Confirm Delta + table metadata:**
 ```sql
 DESCRIBE DETAIL <catalog>.<schema>.<table>;
 ```
+If `format` is not `delta`, exit: "Not a Delta table."
 
-Check `format` column. If not `delta`, exit with:
-> "This table is not a Delta table (format: `<format>`). The lakehouse-cost-discovery skill analyzes Iceberg and Delta tables only."
+Extract: `numFiles`, `sizeInBytes`, avg file size (`sizeInBytes/numFiles`), `partitionColumns`, `clusteringColumns`, `lastModified`, `properties`. Flag small files if avg < target (from `delta.targetFileSize` or default 256MB).
 
-Extract from the result:
-- `numFiles`, `sizeInBytes` -> compute **average file size** = `sizeInBytes / numFiles`
-- `partitionColumns`, `clusteringColumns`
-- `lastModified`, `createdAt`
-- `properties` map
-
-If average file size < target (read `delta.targetFileSize` from properties, default 256 MB), flag small-file issue.
-
-### Step 2 — Gather table properties
-
+**Step 2 — Table properties** (DV, bloom filters, retention):
 ```sql
 SHOW TBLPROPERTIES <catalog>.<schema>.<table>;
 ```
+Extract: `delta.targetFileSize`, `delta.enableDeletionVectors`, `delta.bloomFilterIndexes.*`, `delta.logRetentionDuration`, `delta.deletedFileRetentionDuration`, `delta.checkpoint.writeStatsAsStruct`, `delta.dataSkippingNumIndexedCols`.
 
-Extract key properties:
-- `delta.targetFileSize` -> small-file threshold
-- `delta.enableDeletionVectors` -> DV enabled?
-- `delta.bloomFilterIndexes.*` -> existing bloom filters
-- `delta.logRetentionDuration` -> log retention window
-- `delta.deletedFileRetentionDuration` -> VACUUM retention window
-- `delta.checkpoint.writeStatsAsStruct` -> stats materialized?
-- `delta.dataSkippingNumIndexedCols` -> indexed column count
-
-### Step 3 — Gather version history
-
+**Step 3 — Version history** (bloat, write amplification, compaction):
 ```sql
 DESCRIBE HISTORY <catalog>.<schema>.<table> LIMIT 200;
 ```
+Compute: version count, oldest age, write cadence, last OPTIMIZE/VACUUM timing, write amplification per WRITE/MERGE (from `operationMetrics`: `numOutputBytes` / net new bytes), small-file production rate (`numAddedFiles` + `numOutputBytes` per write), OPTIMIZE effectiveness (`numAddedFiles` vs `numRemovedFiles`).
 
-Compute:
-- **Version count** and **age of oldest retained version**
-- **Write cadence**: average time between commits
-- **Last OPTIMIZE**: most recent `operation = 'OPTIMIZE'`, time since
-- **Last VACUUM**: most recent `operation = 'VACUUM'`, time since
-- **Write amplification per commit**: from `operationMetrics`, extract `numOutputBytes` / net new bytes per WRITE/MERGE
-- **Small-file production rate**: from WRITE operations, `numAddedFiles` and `numOutputBytes` -> average output file size per write
-- **OPTIMIZE effectiveness**: from OPTIMIZE operations, `numAddedFiles` (output) vs `numRemovedFiles` (input) -> compaction ratio
+**Step 4 — Partition sizes** (only if partitioned):
 
-### Step 4 — Gather partition-level sizes (if partitioned)
-
-Only if `partitionColumns` is non-empty. First attempt the `$files` system table:
-
+Try `$files` system table first:
 ```sql
-SELECT
-  <partition_col>,
-  COUNT(*) AS file_count,
-  SUM(size) AS total_bytes,
-  SUM(num_records) AS total_rows
+SELECT <partition_col>, COUNT(*) AS file_count, SUM(size) AS total_bytes, SUM(num_records) AS total_rows
 FROM <catalog>.<schema>.<table>$files
-GROUP BY <partition_col>
-ORDER BY total_bytes DESC
-LIMIT 50;
+GROUP BY <partition_col> ORDER BY total_bytes DESC LIMIT 50;
 ```
+If `$files` unavailable and table < 10GB, fall back to `SELECT <partition_col>, COUNT(*) ... GROUP BY` on the table itself. Skip entirely for tables > 10GB without `$files`.
 
-If `$files` is not available, **and** `sizeInBytes` from Step 1 is below 10 GB, fall back to:
-
+**Step 5 — Query history** (compaction cadence):
 ```sql
-SELECT
-  <partition_col>,
-  COUNT(*) AS row_count
-FROM <catalog>.<schema>.<table>
-GROUP BY <partition_col>
-ORDER BY row_count DESC
-LIMIT 50;
-```
-
-**Safety:** Do NOT run the fallback scan query on tables above 10 GB. Instead note: "Partition-level detail skipped for tables above 10 GB without `$files` system table access."
-
-### Step 5 — Gather query history (if accessible)
-
-```sql
-SELECT
-  statement_type,
-  total_duration_ms,
-  read_bytes,
-  read_rows,
-  produced_rows
+SELECT statement_type, total_duration_ms, read_bytes, read_rows, produced_rows
 FROM system.query.history
 WHERE statement_text ILIKE '%<table>%'
   AND start_time > DATEADD(DAY, -30, CURRENT_TIMESTAMP())
-ORDER BY start_time DESC
-LIMIT 500;
+ORDER BY start_time DESC LIMIT 500;
 ```
+Compute: queries/day, avg scan size, read cost proxy.
 
-Compute:
-- **Query frequency**: queries per day touching this table
-- **Average scan size**: `AVG(read_bytes)`
-- **Read cost proxy**: frequency x avg scan size x compute rate
+### Databricks Report Sections
 
-If `system.query.history` is inaccessible, skip and note: "Query history not accessible with current permissions. Compaction cadence recommendation requires `system.query.history` access."
+1. **Table Overview** — format, files, size, avg file size, last write, partition/cluster cols, DV status
+2. **Small Files** — avg file size vs target, estimated post-OPTIMIZE file count, production rate, fix command
+3. **Version Bloat** — version count, oldest age, last OPTIMIZE/VACUUM timing, retention windows, fix command
+4. **Write Amplification** — bytes written vs net new per MERGE, amplification ratio
+5. **Partition Skew** — partition count, skew ratio, top 3 partitions table (if partitioned)
+6. **Compaction Cadence** — queries/day, avg scan, read overhead, recommended OPTIMIZE cadence (if query history available)
+7. **Deletion Vectors & Indexing** — DV status with REORG recommendation, bloom filter config table, data skipping column count, stats materialization status
+8. **Gaps** — explicitly list what needs the metadata reader: clustering overlap, per-column storage bytes, per-file DV cardinality
+9. **Estimated Total Savings** — table with category, monthly savings, one-time cost, payback
 
-### Step 6 — Produce the Databricks report
-
-```
-## Lakehouse Cost Analysis: <catalog>.<schema>.<table>
-
-### Table Overview
-- Format: Delta (Databricks-managed)
-- Files: <N>  |  Size: <N GB>  |  Avg file: <N MB>
-- Last write: <timestamp>
-- Partitioned by: <cols>  |  Clustered by: <cols>
-- Deletion vectors: <enabled/disabled>
-
-### Small Files
-- Average file size: <N MB> (target: <N MB>)
-- Estimated file count after OPTIMIZE: ~<N> (current: <N>)
-- Small-file production rate: <N MB> avg per write operation
-- **Fix:** `OPTIMIZE <table>`
-
-### Version Bloat
-- <N> versions retained, oldest <N days> ago
-- Last OPTIMIZE: <N days> ago  |  Last VACUUM: <N days> ago
-- Log retention: <N days>  |  VACUUM retention: <N hours>
-- **Fix:** `VACUUM <table> RETAIN <N> HOURS`
-
-### Write Amplification
-- Average bytes written per MERGE: <N GB>
-- Average net new bytes per MERGE: <N GB>
-- Write amplification ratio: <N>x
-- Recommendation: <specific advice>
-
-### Partition Skew [if partitioned]
-- <N> partitions, skew ratio: <N>x
-- Top 3 partitions:
-  | Partition | Files | Bytes | Rows |
-  |-----------|-------|-------|------|
-- Recommendation: <specific advice>
-
-### Compaction Cadence [if query history available]
-- Table queried ~<N> times/day (avg scan <N GB>)
-- Estimated read overhead since last OPTIMIZE: ~$<N>/day
-- Recommended OPTIMIZE cadence: every <N> days
-- Payback per cycle: <N hours>
-
-### Gaps — Signals NOT Available via Databricks SQL
-The following signals require the metadata reader for full coverage:
-- **Clustering overlap ratio**: requires per-file bounds from Delta log
-- **Per-column storage bytes / cold columns**: not exposed via SQL
-- **Per-file DV cardinality**: not exposed via SQL
-
-### Estimated Total Savings
-| Category | Monthly Savings | One-Time Cost | Payback |
-|----------|----------------|---------------|---------|
-| VACUUM + version expiry | $<N>/mo | — | Immediate |
-| Compaction (OPTIMIZE) | $<N>/mo | $<N> | <N> days |
-| **Total** | **$<N>/mo** | **$<N>** | **<N> days** |
-
-> Assumed rates: $<rate>/DBU (compute), $<rate>/GB-month (storage). Override by telling me your rates.
-```
-
-If any section's query returned a permission error or was skipped, replace the section content with a note explaining why and what permission is needed.
+Footer: assumed rates.
 
 ---
 
 ## Error Handling
 
-| Scenario | Behavior |
-|----------|----------|
-| Permission denied on `ICEBERG_TABLE_FILES` | Surface: "The current role does not have access to Iceberg table file metadata. Grant `USAGE` on the database and schema, or ask your Snowflake admin." Skip file-level sections. |
-| Permission denied on `TABLE_STORAGE_METRICS` | Skip storage retention section. Note the limitation. |
-| Permission denied on `system.query.history` | Skip compaction cadence section. Note the limitation. |
-| Table is not Iceberg/Delta | Exit early with clear message and suggest alternatives. |
-| `ICEBERG_TABLE_FILES` returns exactly 10,000 rows | Note: "Sampled first 10,000 files. Full analysis requires the metadata reader for tables with >10,000 data files." |
-| `$files` system table unavailable on Databricks | Fall back to scan query if table < 10 GB, otherwise skip partition detail. |
-| Table > 10 GB on Databricks without `$files` | Skip partition-level scan query. Note the limitation. |
-| Any query fails unexpectedly | Log the error, skip that section, continue with remaining analysis. Never abort the entire report for a single failed query. |
-
----
+- **Permission denied on any query**: skip that section, note the required permission, continue with remaining analysis. Never abort the full report for one failed query.
+- **Not Iceberg/Delta**: exit early with clear message and suggest `/cost-report` alternative.
+- **10,000-row limit hit** (Snowflake): note sampling limitation.
+- **`$files` unavailable** (Databricks): fall back to scan if < 10GB, skip if > 10GB.
 
 ## Usage
 
-The user invokes this skill with a table name:
-- `/lakehouse-cost-discovery mydb.myschema.mytable` -- Analyze a specific table
-- `/lakehouse-cost-discovery catalog.schema.table` -- Databricks three-part name
-- `/lakehouse-cost-discovery` -- If a table was recently discussed in conversation, analyze that table
-
-Use the tools: `sql_execute` (run all analysis queries), `warehouse_list` (detect warehouse type), `schema_inspect` (resolve table identifiers).
+- `/lakehouse-cost-discovery mydb.myschema.mytable` — analyze a specific table
+- `/lakehouse-cost-discovery` — analyze the most recently discussed table
